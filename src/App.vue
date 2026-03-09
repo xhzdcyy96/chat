@@ -14,6 +14,10 @@
   <!-- 聊天室界面 -->
   <div v-else class="chat-container">
     <h1>在线聊天室</h1>
+    <!-- 本地模式提示 -->
+    <div v-if="isLocalMode" class="local-mode-notification">
+      📡 无服务器连接，当前使用本地模式
+    </div>
     <div class="chat-messages" ref="chatMessages">
       <!-- 系统消息 -->
       <div 
@@ -95,6 +99,7 @@ const showEmojiPicker = ref(false)
 const showMenu = ref(false)
 const menuPosition = ref({ x: 0, y: 0 })
 const selectedMessage = ref(null)
+const isLocalMode = ref(false)
 const emojis = ref([
   '😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣',
   '😊', '😇', '🙂', '🙃', '😉', '😌', '😍', '🥰',
@@ -115,16 +120,41 @@ function scrollToBottom() {
   }, 100)
 }
 
-// 监听消息变化，自动滚动到底部
+// 监听消息变化，自动滚动到底部并保存到本地存储
 watch(messages, () => {
   scrollToBottom()
+  if (isLocalMode.value) {
+    saveLocalMessages()
+  }
 }, { deep: true })
+
+// 从本地存储加载消息
+function loadLocalMessages() {
+  try {
+    const storedMessages = localStorage.getItem('chat_messages')
+    if (storedMessages) {
+      messages.value = JSON.parse(storedMessages)
+    }
+  } catch (error) {
+    console.error('Error loading local messages:', error)
+  }
+}
+
+// 保存消息到本地存储
+function saveLocalMessages() {
+  try {
+    localStorage.setItem('chat_messages', JSON.stringify(messages.value))
+  } catch (error) {
+    console.error('Error saving local messages:', error)
+  }
+}
 
 // 设置用户名
 function setUsername() {
   const name = tempUsername.value.trim()
   if (name) {
     username.value = name
+    localStorage.setItem('chat_username', name)
     initWebSocket()
   }
 }
@@ -153,10 +183,23 @@ function handleImageUpload(event) {
     reader.onload = function(e) {
       const imageData = e.target.result
       if (ws.value && ws.value.readyState === WebSocket.OPEN) {
+        // WebSocket模式
         ws.value.send(JSON.stringify({ 
           type: 'image', 
           image: imageData 
         }))
+      } else {
+        // 本地模式
+        isLocalMode.value = true
+        const localImageMessage = {
+          sender: username.value,
+          image: imageData,
+          isUser: true,
+          isRetracted: false,
+          timestamp: Date.now()
+        }
+        messages.value.push(localImageMessage)
+        saveLocalMessages()
       }
     }
     reader.readAsDataURL(file)
@@ -168,16 +211,25 @@ function handleImageUpload(event) {
 // 发送消息
 function sendMessage() {
   const content = messageInput.value.trim()
-  if (content && ws.value && ws.value.readyState === WebSocket.OPEN) {
-    ws.value.send(JSON.stringify({ content }))
-    messageInput.value = ''
-  } else if (ws.value && ws.value.readyState !== WebSocket.OPEN) {
-    messages.value.push({
-      sender: '系统',
-      content: '连接未建立，请刷新页面重试',
-      isUser: false,
-      timestamp: Date.now()
-    })
+  if (content) {
+    if (ws.value && ws.value.readyState === WebSocket.OPEN) {
+      // WebSocket模式
+      ws.value.send(JSON.stringify({ content }))
+      messageInput.value = ''
+    } else {
+      // 本地模式
+      isLocalMode.value = true
+      const localMessage = {
+        sender: username.value,
+        content: content,
+        isUser: true,
+        isRetracted: false,
+        timestamp: Date.now()
+      }
+      messages.value.push(localMessage)
+      saveLocalMessages()
+      messageInput.value = ''
+    }
   }
 }
 
@@ -205,20 +257,22 @@ function closeContextMenu() {
 // 撤回消息
 function retractMessage(message) {
   console.log("retractMessage called", message)
-  if (ws.value) {
-    console.log("WebSocket readyState:", ws.value.readyState)
-    if (ws.value.readyState === WebSocket.OPEN) {
-      const retractData = {
-        type: 'retract', 
-        timestamp: message.timestamp 
-      }
-      console.log("Sending retract request:", retractData)
-      ws.value.send(JSON.stringify(retractData))
-    } else {
-      console.error("WebSocket not open, cannot send retract request")
+  if (ws.value && ws.value.readyState === WebSocket.OPEN) {
+    // WebSocket模式
+    const retractData = {
+      type: 'retract', 
+      timestamp: message.timestamp 
     }
+    console.log("Sending retract request:", retractData)
+    ws.value.send(JSON.stringify(retractData))
   } else {
-    console.error("WebSocket not initialized, cannot send retract request")
+    // 本地模式
+    isLocalMode.value = true
+    const index = messages.value.findIndex(msg => msg.timestamp === message.timestamp)
+    if (index !== -1) {
+      messages.value[index].isRetracted = true
+      saveLocalMessages()
+    }
   }
   showMenu.value = false
   selectedMessage.value = null
@@ -226,55 +280,80 @@ function retractMessage(message) {
 
 // 初始化WebSocket连接
 function initWebSocket() {
-  ws.value = new WebSocket('ws://localhost:3000')
-  
-  ws.value.addEventListener('open', () => {
-    console.log('WebSocket连接成功')
-    // 发送用户名到服务器
-    ws.value.send(JSON.stringify({ type: 'username', username: username.value }))
-  })
-  
-  ws.value.addEventListener('message', (event) => {
-    try {
-      const message = JSON.parse(event.data)
-      // 处理撤回消息
-      if (message.type === 'retract') {
-        const index = messages.value.findIndex(msg => msg.timestamp === message.timestamp)
-        if (index !== -1) {
-          messages.value[index].isRetracted = true
+  try {
+    ws.value = new WebSocket('ws://localhost:3000')
+    
+    ws.value.addEventListener('open', () => {
+      console.log('WebSocket连接成功')
+      isLocalMode.value = false
+      // 发送用户名到服务器
+      ws.value.send(JSON.stringify({ type: 'username', username: username.value }))
+    })
+    
+    ws.value.addEventListener('message', (event) => {
+      try {
+        const message = JSON.parse(event.data)
+        // 处理撤回消息
+        if (message.type === 'retract') {
+          const index = messages.value.findIndex(msg => msg.timestamp === message.timestamp)
+          if (index !== -1) {
+            messages.value[index].isRetracted = true
+          }
+        } else {
+          messages.value.push(message)
         }
-      } else {
-        messages.value.push(message)
+      } catch (error) {
+        console.error('Error parsing message:', error)
       }
-    } catch (error) {
-      console.error('Error parsing message:', error)
-    }
-  })
-  
-  ws.value.addEventListener('close', () => {
-    console.log('WebSocket连接关闭')
+    })
+    
+    ws.value.addEventListener('close', () => {
+      console.log('WebSocket连接关闭')
+      isLocalMode.value = true
+      messages.value.push({
+        sender: '系统',
+        content: '连接已断开，已切换到本地模式',
+        isUser: false,
+        timestamp: Date.now()
+      })
+      loadLocalMessages()
+    })
+    
+    ws.value.addEventListener('error', (error) => {
+      console.error('WebSocket错误:', error)
+      isLocalMode.value = true
+      messages.value.push({
+        sender: '系统',
+        content: '连接出错，已切换到本地模式',
+        isUser: false,
+        timestamp: Date.now()
+      })
+      loadLocalMessages()
+    })
+  } catch (error) {
+    console.error('WebSocket初始化失败:', error)
+    isLocalMode.value = true
     messages.value.push({
       sender: '系统',
-      content: '连接已断开，请刷新页面重新连接',
+      content: 'WebSocket初始化失败，已切换到本地模式',
       isUser: false,
       timestamp: Date.now()
     })
-  })
-  
-  ws.value.addEventListener('error', (error) => {
-    console.error('WebSocket错误:', error)
-    messages.value.push({
-      sender: '系统',
-      content: '连接出错，请刷新页面重试',
-      isUser: false,
-      timestamp: Date.now()
-    })
-  })
+    loadLocalMessages()
+  }
 }
 
 // 组件挂载时添加全局点击事件监听器
 onMounted(() => {
   document.addEventListener('click', closeContextMenu)
+  // 从本地存储加载用户名
+  const storedUsername = localStorage.getItem('chat_username')
+  if (storedUsername) {
+    username.value = storedUsername
+    initWebSocket()
+  }
+  // 从本地存储加载消息
+  loadLocalMessages()
 })
 
 // 组件卸载时清理
@@ -283,6 +362,8 @@ onUnmounted(() => {
     ws.value.close()
   }
   document.removeEventListener('click', closeContextMenu)
+  // 保存消息到本地存储
+  saveLocalMessages()
 })
 </script>
 
@@ -347,6 +428,30 @@ onUnmounted(() => {
   color: white;
   padding: 15px;
   text-align: center;
+}
+
+/* 本地模式提示 */
+.local-mode-notification {
+  background-color: #ff9800;
+  color: white;
+  padding: 10px;
+  text-align: center;
+  font-weight: bold;
+  font-size: 14px;
+  border-bottom: 2px solid #f57c00;
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.8;
+  }
+  100% {
+    opacity: 1;
+  }
 }
 
 .chat-messages {
